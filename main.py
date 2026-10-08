@@ -13,6 +13,7 @@ from services.mic import Recorder
 from services.proactive_service import ProactiveService
 from services.speaker import Speaker
 from services.touchscreen import TouchScreen
+from services.user_summary_updater_service import UserSummaryUpdaterService
 
 
 logging.config.fileConfig('files/logging.conf')
@@ -38,6 +39,7 @@ SERVER_QUERY_TIMEOUT = 15 # in sec
 
 # Streaming STT state
 streaming_future = None  # Future for streaming STT task
+user_summary_updater = None
 
 # Preload of error audios
 with open('files/connection_error.wav', 'rb') as f:
@@ -146,6 +148,11 @@ def proactive_service_event_handler(event, params={}):
         notifications.put(notification)
 
 
+def user_summary_updater_service_event_handler(event):
+    if event == 'update_user_summary':
+        notifications.put({'transition': 'update_user_summary'})
+
+
 def listen_timeout_handler():
     global robot_context
 
@@ -236,6 +243,7 @@ def process_transition(transition, params={}):
             transcript = streaming_future.result(timeout=SERVER_QUERY_TIMEOUT) # Wait for the streaming STT result
         except concurrent.futures.TimeoutError: # Timeout error: play error msg
             logger.error('Timeout error in streaming STT processing')
+            streaming_future.cancel()
             mic.disable_streaming() # Clean up streaming resources
 
             robot_context['continue_conversation'] = False
@@ -246,6 +254,7 @@ def process_transition(transition, params={}):
 
         except Exception as e: # Unable to connect to the server: play error msg
             logger.error(f'Could not make the streaming STT. {str(e)}')
+            streaming_future.cancel()
             mic.disable_streaming() # Clean up streaming resources
 
             robot_context['continue_conversation'] = False
@@ -273,6 +282,7 @@ def process_transition(transition, params={}):
                     response = future.result(timeout=SERVER_QUERY_TIMEOUT) # Wait for the response with timeout
                 except concurrent.futures.TimeoutError: # Timeout error: play error msg
                     logger.error('Timeout error in query_with_text processing')
+                    future.cancel()
 
                     robot_context['continue_conversation'] = False
                     robot_context['proactive_question'] = ''
@@ -282,6 +292,7 @@ def process_transition(transition, params={}):
 
                 except Exception as e:
                     logger.error(f'Could not process query with text. {str(e)}')
+                    future.cancel()
 
                     robot_context['continue_conversation'] = False
                     robot_context['proactive_question'] = ''
@@ -469,6 +480,7 @@ def process_transition(transition, params={}):
 
                 except concurrent.futures.TimeoutError: # Timeout error: play error msg
                     logger.error('Timeout error in proactive query processing')
+                    future.cancel()
 
                     robot_context['continue_conversation'] = False
                     robot_context['proactive_question'] = ''
@@ -478,6 +490,7 @@ def process_transition(transition, params={}):
 
                 except Exception as e: # Unable to connect to the server: play error msg
                     logger.error(f'Could not make the proactive query. {str(e)}')
+                    future.cancel()
 
                     robot_context['continue_conversation'] = False
                     robot_context['proactive_question'] = ''
@@ -516,6 +529,7 @@ def process_transition(transition, params={}):
 
                 except concurrent.futures.TimeoutError: # Timeout error: play error ms
                     logger.error('Timeout error in proactive query processing')
+                    future.cancel()
 
                     robot_context['continue_conversation'] = False
                     robot_context['proactive_question'] = ''
@@ -525,6 +539,7 @@ def process_transition(transition, params={}):
 
                 except Exception as e: # Error in server connection
                     logger.error(f'Could not make the proactive query. {str(e)}')
+                    future.cancel()
 
                     robot_context['continue_conversation'] = False
                     robot_context['proactive_question'] = ''
@@ -562,6 +577,38 @@ def process_transition(transition, params={}):
             else:
                 leds.set(LedState.static_color((0,0,0))) # static black color
 
+    # User summary update (low-frequency maintenance transition)
+    elif transition == 'update_user_summary':
+        if robot_context['state'] not in ['idle', 'idle_presence']:
+            logger.info(f'User summary update skipped because robot is busy ({robot_context["state"]})')
+        elif user_summary_updater is None:
+            logger.warning('User summary updater service is not available')
+        else:
+            previous_state = robot_context['state']
+            robot_context['state'] = 'update_user_summary'
+            leds.set(LedState.loop((255,255,0))) # set yellow loop color to indicate update in progress
+
+            # Pause sensors/audio to avoid conflicts while updating summaries and current conversations.
+            wf.stop()
+            pd.stop()
+            mic.stop()
+
+            try:
+                updated_users = user_summary_updater.run_update_now()
+                logger.info(f'User summary update completed. Updated users: {updated_users}')
+            except Exception as e:
+                logger.error(f'Could not update user summaries. {str(e)}')
+            finally:
+                leds.set(LedState.static_color((0,0,0))) # set static black color to indicate update completed
+                if previous_state == 'idle_presence':
+                    robot_context['state'] = 'idle_presence'
+                    pd.start()
+                    wf.start()
+                else:
+                    robot_context['state'] = 'idle'
+                    pd.start()
+                    wf.stop()
+
     else:
         logger.info(f'Transition {transition} discarded')
 
@@ -577,6 +624,7 @@ if __name__ == '__main__':
     pd = PresenceDetector(pd_event_handler)
 
     proactive = ProactiveService(proactive_service_event_handler)
+    user_summary_updater = UserSummaryUpdaterService(user_summary_updater_service_event_handler)
 
     speaker = Speaker(speaker_event_handler)
     mic = Recorder(mic_event_handler)
@@ -584,6 +632,8 @@ if __name__ == '__main__':
 
     touch.start()
     pd.start()
+
+    user_summary_updater.start()
 
     logger.info('Ready')
     try:
@@ -607,6 +657,8 @@ if __name__ == '__main__':
         speaker.start(powerdown_audio) # play goodbye audio
 
         touch.stop()
+
+        user_summary_updater.stop()
 
         server.dump_conversation_db(robot_context['username']) # dump in-RAM conversation history before exit
 
