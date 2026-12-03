@@ -2,7 +2,11 @@
 # (TTS, STT)
 from google.cloud import speech, texttospeech
 
+import logging
 import time
+
+logger = logging.getLogger('GoogleAPI')
+logger.setLevel(logging.DEBUG)
 
 # TTS
 clientTTS = texttospeech.TextToSpeechClient()
@@ -53,16 +57,27 @@ def speech_to_text(audio_bytes):
         str: The transcribed text
     """
     audio = speech.RecognitionAudio(content=audio_bytes)
-    response = clientSTT.recognize(config=stt_config, audio=audio)
+    try:
+        response = clientSTT.recognize(config=stt_config, audio=audio)
+    except Exception:
+        logger.exception(f"Google STT (non-streaming) request failed ({len(audio_bytes)} audio bytes)")
+        raise
+
+    if not response.results:
+        logger.warning(f"Google STT (non-streaming) returned no results ({len(audio_bytes)} audio bytes)")
 
     # The first alternative is the most likely one
     return "".join(result.alternatives[0].transcript for result in response.results)
 
 def text_to_speech(text):
     synthesis_input = texttospeech.SynthesisInput(text=text)
-    response = clientTTS.synthesize_speech(
-        input=synthesis_input, voice=voice, audio_config=tts_config
-    )
+    try:
+        response = clientTTS.synthesize_speech(
+            input=synthesis_input, voice=voice, audio_config=tts_config
+        )
+    except Exception:
+        logger.exception(f"Google TTS request failed (text length: {len(text)})")
+        raise
 
     return response.audio_content
 
@@ -116,7 +131,11 @@ def streaming_speech_to_text(audio_generator):
     """
     # Create requests and collect audio for potential fallback
     requests, collected_audio = create_streaming_requests_with_collection(audio_generator)
-    responses = clientSTT.streaming_recognize(streaming_config, requests)
+    try:
+        responses = clientSTT.streaming_recognize(streaming_config, requests)
+    except Exception:
+        logger.exception("Google STT streaming request could not be done")
+        raise
     
     transcript = ""
     silence_detection_time = None
@@ -154,7 +173,9 @@ def streaming_speech_to_text(audio_generator):
     except Exception as e:
         # If the stream ends or there's an error, return what we have
         # Use last interim result if available
+        logger.error(f"Google STT streaming failed: {type(e).__name__}: {e}", exc_info=True)
         if not transcript and last_interim_transcript:
+            logger.warning(f"Using last interim transcript after streaming failure :: '{last_interim_transcript}'")
             transcript = last_interim_transcript
     
     audio_bytes = b''.join(collected_audio) if collected_audio else b''
@@ -182,20 +203,24 @@ def compose_streaming_fallback_speech_to_text(audio_generator):
     
     # Step 2: Fallback if result is empty
     if not transcript and audio_bytes:
+        logger.info("Empty streaming transcript, falling back to non-streaming STT")
         try:
             fallback_start = time.time()
             fallback_transcript = speech_to_text(audio_bytes)
             fallback_time = time.time() - fallback_start
             
             if fallback_transcript:
+                logger.info(f"Fallback STT result ({fallback_time:.2f} seconds) :: '{fallback_transcript}'")
                 transcript = fallback_transcript
                 # Add fallback time to total time
                 if silence_time is not None:
                     silence_time += fallback_time
                 else:
                     silence_time = fallback_time
-        except Exception:
+            else:
+                logger.warning("Fallback STT also returned an empty transcript")
+        except Exception as e:
             # Fallback failed, keep original transcript
-            pass
+            logger.error(f"Fallback STT failed: {type(e).__name__}: {e}")
     
     return transcript, silence_time

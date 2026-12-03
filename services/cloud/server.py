@@ -79,6 +79,7 @@ def query(request: Request):
     logger.info(f"STT result ({time.time() - start_time:.2f} seconds) :: '{request.text}'")
     
     if not request.text:
+        logger.warning('STT returned an empty transcript, query discarded')
         return None
 
     # Set context variables
@@ -90,6 +91,7 @@ def query(request: Request):
 
     # Check if LLM response text robot is empty
     if not text_response:
+        logger.warning('LLM returned an empty text response, nothing to say')
         return None
 
     # TTS + response object
@@ -98,6 +100,7 @@ def query(request: Request):
 def query_with_text(request: Request):
     """Process query with text already transcribed LLM + TTS"""
     if not request.text:
+        logger.warning('Empty text in query_with_text, query discarded')
         return None
 
     logger.info(f"Processing query with streaming STT text: '{request.text}'")
@@ -111,6 +114,7 @@ def query_with_text(request: Request):
 
     # Check if LLM response text robot is empty
     if not text_response:
+        logger.warning('LLM returned an empty text response, nothing to say')
         return None
 
     # TTS + response object
@@ -146,6 +150,9 @@ def proactive_query(request: Request):
 
     # Generate the response
     text_response, robot_context = _generate_llm_response('', context_variables) # Empty input_text since it's a proactive question
+
+    if not text_response:
+        logger.warning('LLM returned an empty text response for a proactive question')
 
     # TTS + response object
     return _build_tts_response(request, text_response, robot_context)

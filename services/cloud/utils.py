@@ -1,4 +1,7 @@
 import json
+import logging
+
+logger = logging.getLogger('Utils')
 
 
 def load_json(filename, default):
@@ -7,7 +10,11 @@ def load_json(filename, default):
     try:
         with open(filename, "r", encoding="utf-8") as file:
             data = json.load(file)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError:
+        logger.warning(f"File {filename} not found, using default value")
+        data = default
+    except json.JSONDecodeError as e:
+        logger.error(f"File {filename} contains invalid JSON ({e}), using default value")
         data = default
 
     return data

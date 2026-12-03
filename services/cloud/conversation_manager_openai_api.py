@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import datetime
 from threading import Lock
 
@@ -6,6 +7,9 @@ from openai import OpenAI
 
 from .utils import load_json, save_json
 
+
+logger = logging.getLogger('ConversationManager')
+logger.setLevel(logging.DEBUG)
 
 client = OpenAI()
 conversation_state_lock = Lock() # Lock to ensure thread-safe access to conversation state variables
@@ -71,8 +75,10 @@ def load_conversation_history(username, filename=DEFAULT_FULL_CONVERSATIONS_FILE
             # Context history is loaded from current conversations plus profile summary.
             user_summary = load_user_summary(username)
             prev_current_conversations = load_current_conversations_db(username)
+            logger.info(f"Loaded context for {username}: {len(prev_current_conversations)} previous messages, summary {'found' if user_summary else 'not found'}")
 
         else:
+            logger.debug("No username provided, starting without conversation history")
             user_summary = ""
             prev_current_conversations = []
 
@@ -97,12 +103,14 @@ def save_conversation_history(
 
                 # Save/update current conversations database for contextual memory
                 save_current_conversations_db(username, current_conversation, filename=current_conversations_filename)
+                logger.info(f"Saved {len(current_conversation)} messages for {username}")
 
             else:  # Save conversation history to unknown user database. -- ONLY FOR TESTING PURPOSES --
                 conversation = load_json(unknown_filename, [])
 
                 conversation.extend(current_conversation)
                 save_json(unknown_filename, conversation)
+                logger.info(f"Saved {len(current_conversation)} messages to unknown users database")
 
 
 # Clear conversation history in-RAM (temporal context conversation)
@@ -122,6 +130,8 @@ def handle_tool_call(tool_call, context_data):
     tool_name = tool_call.function.name
     args = json.loads(tool_call.function.arguments)
 
+    logger.info(f"Tool call '{tool_name}' :: {args}")
+
     result = ""
     robot_action = {}
 
@@ -132,6 +142,7 @@ def handle_tool_call(tool_call, context_data):
             robot_action = {"action": "record_face", "username": args["username"]}
         else:
             result = "False"
+            logger.warning("record_face tool called with unknown username")
 
     elif tool_name == "set_username":
         username = args.get("username", "Desconocido")
@@ -140,6 +151,10 @@ def handle_tool_call(tool_call, context_data):
             robot_action = {"action": "set_username", "username": args["username"]}
         else:
             result = "False"
+            logger.warning("set_username tool called with unknown username")
+
+    else:
+        logger.warning(f"Tool call '{tool_name}' ignored (unknown tool or invalid context)")
 
     return result, robot_action
 
@@ -187,6 +202,14 @@ def get_tools_for_context(context_data):
     return tools_to_use
 
 
+def _create_completion(completion_args):
+    try:
+        return client.chat.completions.create(**completion_args)
+    except Exception as e:
+        logger.error(f"OpenAI chat completion request failed :: {e}")
+        raise
+
+
 def generate_response(input_text, context_data=None):
     """Generate response from user input, context data, and conversation history."""
 
@@ -209,7 +232,7 @@ def generate_response(input_text, context_data=None):
         completion_args["tools"] = tools_to_use
 
     robot_action = {}
-    response = client.chat.completions.create(**completion_args)
+    response = _create_completion(completion_args)
 
     if response.choices[0].message.tool_calls:
         tool_call = response.choices[0].message.tool_calls[0]
@@ -224,7 +247,7 @@ def generate_response(input_text, context_data=None):
             }
         )
 
-        response = client.chat.completions.create(**completion_args)
+        response = _create_completion(completion_args)
 
     # Extract response text from OpenAI response
     response_text = response.choices[0].message.content
@@ -236,6 +259,7 @@ def generate_response(input_text, context_data=None):
     try:
         robot_context = json.loads(response_text)
     except json.JSONDecodeError:
+        logger.error(f"LLM response is not valid JSON :: {response_text}")
         robot_context = {}
 
     response_text = robot_context.pop("response", "").translate(str.maketrans("'", '"', "*_#"))
