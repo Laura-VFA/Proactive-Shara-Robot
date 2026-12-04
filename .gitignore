@@ -166,12 +166,8 @@ cython_debug/
 ibm-credentials.env
 *credentials.json
 
-# Conversation files
-conversations_db.json
-conversations_unknown_db.json
-current_conversations_db.json
-users_summaries.json
-
+# Conversation and memory files
+files/memory/
 
 # Other
 *.pickle

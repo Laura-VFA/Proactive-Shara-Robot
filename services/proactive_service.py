@@ -17,7 +17,7 @@ class ProactiveService:
 
         self.next_close_face_question_time = {}
         try:
-            with open('files/conversations_db.json', "r", encoding="utf-8") as file:
+            with open('files/memory/conversations_db.json', "r", encoding="utf-8") as file:
                 users = list(json.load(file).keys())
                 self.next_close_face_question_time = {user: datetime.now() for user in users}
         except (FileNotFoundError, json.JSONDecodeError):

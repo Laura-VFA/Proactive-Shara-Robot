@@ -16,10 +16,10 @@ conversation_state_lock = Lock() # Lock to ensure thread-safe access to conversa
 
 DEFAULT_PROMPT_FILE = "files/shara_prompt.txt"
 DEFAULT_TOOLS_FILE = "files/tools_config.json"
-DEFAULT_SUMMARIES_FILE = "files/users_summaries.json"
-DEFAULT_CURRENT_CONVERSATIONS_FILE = "files/current_conversations_db.json"
-DEFAULT_FULL_CONVERSATIONS_FILE = "files/conversations_db.json"
-DEFAULT_UNKNOWN_CONVERSATIONS_FILE = "files/conversations_unknown_db.json"
+DEFAULT_SUMMARIES_FILE = "files/memory/users_summaries.json"
+DEFAULT_CURRENT_CONVERSATIONS_FILE = "files/memory/current_conversations_db.json"
+DEFAULT_FULL_CONVERSATIONS_FILE = "files/memory/conversations_db.json"
+DEFAULT_UNKNOWN_CONVERSATIONS_FILE = "files/memory/conversations_unknown_db.json"
 
 prev_current_conversations = []  # Persisted context loaded for the active known user.
 current_conversation = []  # In-memory messages for the active conversation to be dumped later.
@@ -166,7 +166,7 @@ def build_messages(input_text, context_data):
 
     # Inject user summary as high-priority context when available.
     if user_summary:
-        messages.append({"role": "developer", "content": f"Resumen de usuario: {user_summary}"})
+        messages.append({"role": "developer", "content": f"Memoria del usuario: {user_summary}"})
 
     messages += prev_current_conversations + current_conversation  # include current contextual conversations
     user_message = {
