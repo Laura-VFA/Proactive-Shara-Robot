@@ -221,15 +221,15 @@ def generate_response(input_text, context_data=None):
         tools_to_use = get_tools_for_context(context_data)
 
     completion_args = {
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna", 
         "response_format": {"type": "json_object"},
         "store": True,
-        "temperature": 1,
-        "top_p": 1,
+        "reasoning_effort": "low", # TODO check if medium better
         "messages": messages,
     }
     if tools_to_use:  # Only add 'tools' if there are tools available
         completion_args["tools"] = tools_to_use
+        completion_args["reasoning_effort"] = "none" # gpt-6 does not allow reasoning with tool calls
 
     robot_action = {}
     response = _create_completion(completion_args)
