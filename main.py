@@ -360,6 +360,11 @@ def process_transition(transition, params={}):
                             logger.info(f'Query processing error, back to idle')
                             logger.info(f'Handling transition processing_query2idle_presence')
 
+                            try:
+                                server.dump_conversation_db(robot_context['username']) # Do not leave messages in RAM for the next user
+                            except Exception as e:
+                                logger.warning(f'Could not dump conversation database. {str(e)}')
+
                             robot_context['state'] = 'idle_presence'
                             robot_context['username'] = None
                             robot_context['proactive_question'] = ''           
