@@ -1,4 +1,5 @@
 import logging
+import os
 from datetime import datetime, timedelta
 from threading import Event, Thread
 
@@ -6,15 +7,16 @@ from .cloud.utils import load_json, save_json
 from .cloud.user_summary_openai_api import summarize_user_profile
 
 
+BACKUPS_TO_KEEP = 7  # Number of dated summaries backups to keep
+
+
 class UserSummaryUpdaterService:
     def __init__(
         self,
         callback,
         update_interval_hours=24, # Time interval in hours for the user summary update
-        daily_update_hour=13, # Hour of the day (0-23) when the daily update should be triggered
-        daily_update_minute=50, # Minute of the hour (0-59) when the daily update should be triggered
-        retry_delay_minutes=5, # Delay in minutes before retrying a failed update
-        max_retry_attempts=1 # Maximum number of retry attempts for failed updates
+        daily_update_hour=10, # Hour of the day (0-23) when the daily update should be triggered
+        daily_update_minute=14, # Minute of the hour (0-59) when the daily update should be triggered
     ) -> None:
         self.logger = logging.getLogger('UserSummaryUpdater')
         self.logger.setLevel(logging.DEBUG)
@@ -24,9 +26,6 @@ class UserSummaryUpdaterService:
         self.update_interval_hours = update_interval_hours
         self.daily_update_hour = daily_update_hour
         self.daily_update_minute = daily_update_minute
-        self.retry_delay_minutes = retry_delay_minutes
-        self.max_retry_attempts = max_retry_attempts
-        self.retry_attempts = 0
         self.next_update_time = self._calculate_next_update_time(datetime.now())
 
         self.stopped = Event()
@@ -69,58 +68,66 @@ class UserSummaryUpdaterService:
                 try:
                     self.logger.info('Nightly update time reached. Triggering update event')
                     self.callback('update_user_summary')
-                    self.retry_attempts = 0
-                    self.next_update_time = self._calculate_next_update_time(datetime.now())
-                    self.logger.info(f'Next user summary update scheduled at {self.next_update_time}')
-                except Exception as e: 
+                except Exception as e:
                     self.logger.error(f'Could not trigger user summary update event. {str(e)}')
 
-                    if self.retry_attempts < self.max_retry_attempts: # Retry if the maximum number of attempts has not been reached
-                        self.retry_attempts += 1
-                        self.next_update_time = datetime.now() + timedelta(minutes=self.retry_delay_minutes)
-                        self.logger.warning(
-                            f'Retrying user summary update in {self.retry_delay_minutes} minutes '
-                            f'({self.retry_attempts}/{self.max_retry_attempts}) at {self.next_update_time}'
-                        )
-                    else: # If the maximum number of attempts has been reached, log an error and schedule the next update for the next day
-                        self.retry_attempts = 0
-                        self.next_update_time = self._calculate_next_update_time(datetime.now())
-                        self.logger.error(f'Max retry attempts reached. Next daily attempt at {self.next_update_time}')
+                self.next_update_time = self._calculate_next_update_time(datetime.now())
+                self.logger.info(f'Next user summary update scheduled at {self.next_update_time}')
+
+    def _backup_summaries(self, users_summaries, backups_dir):
+        ''' Save a dated backup of the summaries and remove the oldest ones. --- ONLY FOR TESTING PURPOSES ---'''
+        os.makedirs(backups_dir, exist_ok=True)
+        save_json(os.path.join(backups_dir, f"users_summaries_{datetime.now().strftime('%Y-%m-%d_%H%M%S')}.json"), users_summaries)
+
+        backups = sorted(f for f in os.listdir(backups_dir) if f.startswith('users_summaries_') and f.endswith('.json'))
+        for old_backup in backups[:-BACKUPS_TO_KEEP]:
+            os.remove(os.path.join(backups_dir, old_backup))
 
     def run_update_now(self):
-        current_conversations_dict = load_json('files/current_conversations_db.json', {})
+        conversations_file = 'files/memory/current_conversations_db.json'
+        summaries_file = 'files/memory/users_summaries.json'
+        backups_dir = 'files/memory/backups'
 
+        current_conversations = load_json(conversations_file, {})
         updated_users = []
-        remaining_current_conversations = {}
 
-        if not current_conversations_dict:
+        if not current_conversations:
             self.logger.info('No current conversations to summarize')
-        else:
-            users_summaries = load_json('files/users_summaries.json', {})
+            return updated_users
 
-            for username, messages in current_conversations_dict.items():
-                summarized_ok = False
+        users_summaries = load_json(summaries_file, {})
+        self._backup_summaries(users_summaries, backups_dir)  # Backup before modifying anything
 
-                if username and messages:
-                    previous_summary = users_summaries.get(username, '')
-                    updated_summary = None
+        summarized_counts = {}  # username -> number of messages that were summarized
 
-                    try:
-                        updated_summary = summarize_user_profile(username, previous_summary, messages)
-                    except Exception as e:
-                        self.logger.warning(f'Could not summarize user {username}. {str(e)}')
+        for username, messages in current_conversations.items():
+            if not (username and messages):
+                continue
 
-                    if updated_summary:
-                        users_summaries[username] = updated_summary
-                        updated_users.append(username)
-                        summarized_ok = True
+            try:
+                users_summaries[username] = summarize_user_profile(
+                    username, users_summaries.get(username, {}), messages
+                )
+                summarized_counts[username] = len(messages)
+                updated_users.append(username)
+            except Exception as e:
+                self.logger.warning(f'Could not summarize user {username}. {str(e)}')
 
-                if messages and not summarized_ok:
-                    remaining_current_conversations[username] = messages # Keep messages if summarization failed
+        save_json(summaries_file, users_summaries)
 
-            save_json('files/users_summaries.json', users_summaries)
-            save_json('files/current_conversations_db.json', remaining_current_conversations)
+        # Reload the file and remove ONLY the messages that were summarized,
+        # keeping any message that arrived while the OpenAI call was running
+        latest_conversations = load_json(conversations_file, {})
+        for username, count in summarized_counts.items():
+            remaining_messages = latest_conversations.get(username, [])[count:]
+            if remaining_messages:
+                latest_conversations[username] = remaining_messages
+            else:
+                latest_conversations.pop(username, None)
+        save_json(conversations_file, latest_conversations)
 
-        pending_users = len(remaining_current_conversations)
-        self.logger.info(f'User summaries updated for {len(updated_users)} users and {pending_users} users kept for retry')
+        self.logger.info(
+            f'User summaries updated for {len(updated_users)} users; '
+            f'{len(latest_conversations)} users with pending conversations'
+        )
         return updated_users
