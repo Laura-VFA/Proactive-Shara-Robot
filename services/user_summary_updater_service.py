@@ -15,8 +15,8 @@ class UserSummaryUpdaterService:
         self,
         callback,
         update_interval_hours=24, # Time interval in hours for the user summary update
-        daily_update_hour=10, # Hour of the day (0-23) when the daily update should be triggered
-        daily_update_minute=14, # Minute of the hour (0-59) when the daily update should be triggered
+        daily_update_hour=23, # Hour of the day (0-23) when the daily update should be triggered
+        daily_update_minute=59, # Minute of the hour (0-59) when the daily update should be triggered
     ) -> None:
         self.logger = logging.getLogger('UserSummaryUpdater')
         self.logger.setLevel(logging.DEBUG)
