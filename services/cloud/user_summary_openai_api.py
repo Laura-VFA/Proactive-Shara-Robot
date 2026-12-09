@@ -25,7 +25,7 @@ Memory structure (see `empty_summary`):
   recent_events -> things that happened on a date ("Jugó a Magic con amigos")
 """
 
-client = OpenAI()
+client = OpenAI(timeout=240, max_retries=2)  # 4 min per attempt; transient errors are retried by the client
 logger = logging.getLogger("UserSummaryUpdater")
 ops_logger = logging.getLogger("SummaryOperations")  # Own log file (logs/summary_operations.log), see files/logging.conf
 

@@ -43,7 +43,7 @@ def load_user_summary(username, filename=DEFAULT_SUMMARIES_FILE):
 
     if username:
         summaries = load_json(filename, {})
-        summary = summaries.get(username, "")
+        summary = summaries.get("users", {}).get(username, "")
 
     return summary
 
@@ -166,7 +166,7 @@ def build_messages(input_text, context_data):
 
     # Inject user summary as high-priority context when available.
     if user_summary:
-        messages.append({"role": "developer", "content": f"Memoria del usuario: {user_summary}"})
+        messages.append({"role": "developer", "content": f"Memoria del usuario: {json.dumps(user_summary, ensure_ascii=False)}"})
 
     messages += prev_current_conversations + current_conversation  # include current contextual conversations
     user_message = {

@@ -26,7 +26,8 @@ robot_context = { # Eva status & knowledge of the environment
     'username': None, 
     'continue_conversation': False, 
     'proactive_question': '',
-    'unknown_user_interactions': 0
+    'unknown_user_interactions': 0,
+    'summary_pending': False # User summary update postponed because the robot was busy
 }
 
 notifications = queue.Queue() # Transition state queue
@@ -585,13 +586,15 @@ def process_transition(transition, params={}):
     # User summary update (low-frequency maintenance transition)
     elif transition == 'update_user_summary':
         if robot_context['state'] not in ['idle', 'idle_presence']:
-            logger.info(f'User summary update skipped because robot is busy ({robot_context["state"]})')
+            robot_context['summary_pending'] = True # It will be done when the robot is idle again
+            logger.info(f'User summary update postponed because robot is busy ({robot_context["state"]})')
         elif user_summary_updater is None:
             logger.warning('User summary updater service is not available')
         else:
             previous_state = robot_context['state']
             robot_context['state'] = 'update_user_summary'
-            leds.set(LedState.loop((255,255,0))) # set yellow loop color to indicate update in progress
+            leds.set(LedState.loop((255,165,0))) # set yellow loop color to indicate update in progress
+            eyes.set('neutral_closed') # close eyes to indicate update in progress
 
             # Pause sensors/audio to avoid conflicts while updating summaries and current conversations.
             wf.stop()
@@ -605,6 +608,7 @@ def process_transition(transition, params={}):
                 logger.error(f'Could not update user summaries. {str(e)}')
             finally:
                 leds.set(LedState.static_color((0,0,0))) # set static black color to indicate update completed
+                eyes.set('neutral') # open eyes to indicate update completed
                 if previous_state == 'idle_presence':
                     robot_context['state'] = 'idle_presence'
                     pd.start()
@@ -616,6 +620,11 @@ def process_transition(transition, params={}):
 
     else:
         logger.info(f'Transition {transition} discarded')
+
+    # Run the postponed user summary update as soon as the robot is idle again
+    if robot_context['summary_pending'] and robot_context['state'] in ['idle', 'idle_presence']:
+        robot_context['summary_pending'] = False
+        notifications.put({'transition': 'update_user_summary'})
 
 
 if __name__ == '__main__':
@@ -634,6 +643,10 @@ if __name__ == '__main__':
     speaker = Speaker(speaker_event_handler)
     mic = Recorder(mic_event_handler)
     touch = TouchScreen(touchscreen_event_handler)
+
+    if user_summary_updater.is_update_pending(): # Missed user summary update (robot was off): done before starting to work
+        logger.info('Pending user summary update detected')
+        notifications.put({'transition': 'update_user_summary'})
 
     touch.start()
     pd.start()
