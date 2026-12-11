@@ -3,13 +3,12 @@ import os
 from datetime import datetime, timedelta
 from threading import Event, Thread
 
-from .cloud.utils import load_json, save_json
+from .cloud import user_store
+from .cloud.utils import save_json
 from .cloud.user_summary_openai_api import summarize_user_profile
 
 
 BACKUPS_TO_KEEP = 7  # Number of dated summaries backups to keep
-SUMMARIES_FILE = 'files/memory/users_summaries.json'
-CONVERSATIONS_FILE = 'files/memory/current_conversations_db.json'
 BACKUPS_DIR = 'files/memory/backups'
 LAST_RUN_FORMAT = '%d-%m-%Y %H:%M'
 
@@ -49,7 +48,7 @@ class UserSummaryUpdaterService:
 
     def _load_last_run(self):
         try:
-            return datetime.strptime(load_json(SUMMARIES_FILE, {}).get('last_run'), LAST_RUN_FORMAT)
+            return datetime.strptime(user_store.get_last_run(), LAST_RUN_FORMAT)
         except (TypeError, ValueError): # Missing or malformed last_run
             return None
 
@@ -112,52 +111,45 @@ class UserSummaryUpdaterService:
         return self.last_run.strftime(LAST_RUN_FORMAT)
 
     def run_update_now(self):
-        current_conversations = load_json(CONVERSATIONS_FILE, {})
+        pending_users = user_store.users_with_current_conversations()
         updated_users = []
-        summaries_data = load_json(SUMMARIES_FILE, {})
 
-        if not current_conversations:
+        if not pending_users:
             self.logger.info('No current conversations to summarize')
 
             # Update the last run time even if there are no conversations to summarize, so that the next scheduled update will be in the future
-            summaries_data['last_run'] = self._set_last_run()
-            save_json(SUMMARIES_FILE, summaries_data)
+            user_store.set_last_run(self._set_last_run())
             return updated_users
 
-        users_summaries = summaries_data.setdefault('users', {})
-        self._backup_summaries(summaries_data)  # Backup before modifying anything
+        # Backup of the summaries that are about to be modified
+        self._backup_summaries({'users': {username: user_store.load_summary(username, {}) for username in pending_users}})
 
         summarized_counts = {}  # username -> number of messages that were summarized
 
-        for username, messages in current_conversations.items():
-            if not (username and messages):
+        for username in pending_users:
+            messages = user_store.load_current_conversations(username)
+            if not messages:
                 continue
 
             try:
-                users_summaries[username] = summarize_user_profile(
-                    username, users_summaries.get(username, {}), messages
+                new_summary = summarize_user_profile(
+                    username, user_store.load_summary(username, {}), messages
                 )
+                user_store.save_summary(username, new_summary)
                 summarized_counts[username] = len(messages)
                 updated_users.append(username)
             except Exception as e:
                 self.logger.warning(f'Could not summarize user {username}. {str(e)}')
 
-        summaries_data['last_run'] = self._set_last_run()
-        save_json(SUMMARIES_FILE, summaries_data)
+        user_store.set_last_run(self._set_last_run())
 
-        # Reload the file and remove ONLY the messages that were summarized,
+        # Remove ONLY the messages that were summarized,
         # keeping any message that arrived while the OpenAI call was running
-        latest_conversations = load_json(CONVERSATIONS_FILE, {})
         for username, count in summarized_counts.items():
-            remaining_messages = latest_conversations.get(username, [])[count:]
-            if remaining_messages:
-                latest_conversations[username] = remaining_messages
-            else:
-                latest_conversations.pop(username, None)
-        save_json(CONVERSATIONS_FILE, latest_conversations)
+            user_store.remove_first_current_conversations(username, count)
 
         self.logger.info(
             f'User summaries updated for {len(updated_users)} users; '
-            f'{len(latest_conversations)} users with pending conversations'
+            f'{len(user_store.users_with_current_conversations())} users with pending conversations'
         )
         return updated_users

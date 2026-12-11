@@ -5,6 +5,7 @@ from threading import Lock
 
 from openai import OpenAI
 
+from . import user_store
 from .utils import load_json, save_json
 
 
@@ -16,9 +17,6 @@ conversation_state_lock = Lock() # Lock to ensure thread-safe access to conversa
 
 DEFAULT_PROMPT_FILE = "files/shara_prompt.txt"
 DEFAULT_TOOLS_FILE = "files/tools_config.json"
-DEFAULT_SUMMARIES_FILE = "files/memory/users_summaries.json"
-DEFAULT_CURRENT_CONVERSATIONS_FILE = "files/memory/current_conversations_db.json"
-DEFAULT_FULL_CONVERSATIONS_FILE = "files/memory/conversations_db.json"
 DEFAULT_UNKNOWN_CONVERSATIONS_FILE = "files/memory/conversations_unknown_db.json"
 
 prev_current_conversations = []  # Persisted context loaded for the active known user.
@@ -39,36 +37,32 @@ def load_tools(filename=DEFAULT_TOOLS_FILE):
         return json.load(file)
 
 
-def load_user_summary(username, filename=DEFAULT_SUMMARIES_FILE):
+def load_user_summary(username):
     summary = ""
 
     if username:
-        summaries = load_json(filename, {})
-        summary = summaries.get("users", {}).get(username, "")
+        summary = user_store.load_summary(username, "")
 
     return summary
 
 
-def load_current_conversations_db(username, filename=DEFAULT_CURRENT_CONVERSATIONS_FILE):
+def load_current_conversations_db(username):
     previous_current_conversations = []
 
     if username:
-        current_conversations_dict = load_json(filename, {})
-        previous_current_conversations = current_conversations_dict.get(username, [])
+        previous_current_conversations = user_store.load_current_conversations(username)
 
     return previous_current_conversations
 
 
-def save_current_conversations_db(username, conversation_messages, filename=DEFAULT_CURRENT_CONVERSATIONS_FILE):
+def save_current_conversations_db(username, conversation_messages):
     if username and conversation_messages:
         # Update current conversations context with new messages for the user.
-        current_conversations_dict = load_json(filename, {})
-        current_conversations_dict.setdefault(username, []).extend(conversation_messages)
-        save_json(filename, current_conversations_dict)
+        user_store.append_current_conversations(username, conversation_messages)
 
 
 # Load context history (consisting of user summary and current conversations)
-def load_conversation_history(username, filename=DEFAULT_FULL_CONVERSATIONS_FILE):
+def load_conversation_history(username):
     global prev_current_conversations, user_summary
 
     with conversation_state_lock:
@@ -87,23 +81,16 @@ def load_conversation_history(username, filename=DEFAULT_FULL_CONVERSATIONS_FILE
 # Save conversation messages to full db and current-context db (or unknown db).
 def save_conversation_history(
     username,
-    filename=DEFAULT_FULL_CONVERSATIONS_FILE,
-    current_conversations_filename=DEFAULT_CURRENT_CONVERSATIONS_FILE,
     unknown_filename=DEFAULT_UNKNOWN_CONVERSATIONS_FILE,
 ):
     with conversation_state_lock:
         if current_conversation:  # Save only if there are messages to persist
             if username:  # Save conversation history only if username is provided
-                full_conversations_dict = load_json(filename, {})
+                # Save conversation history to the user's full conversation file
+                user_store.append_conversations(username, current_conversation)
 
-                # Update conversation history
-                full_conversations_dict.setdefault(username, []).extend(current_conversation)
-
-                # Save conversation history to file (full conversation database)
-                save_json(filename, full_conversations_dict)
-
-                # Save/update current conversations database for contextual memory
-                save_current_conversations_db(username, current_conversation, filename=current_conversations_filename)
+                # Save/update the user's current conversations file for contextual memory
+                save_current_conversations_db(username, current_conversation)
                 logger.info(f"Saved {len(current_conversation)} messages for {username}")
 
             else:  # Save conversation history to unknown user database. -- ONLY FOR TESTING PURPOSES --
@@ -142,7 +129,7 @@ def handle_tool_call(tool_call, context_data):
         username = args.get("username", "Desconocido")
         if username != "Desconocido":
             result = "True"
-            robot_action = {"action": "record_face", "username": args["username"]}
+            robot_action = {"action": "record_face", "username": user_store.canonical_username(args["username"])}
         else:
             result = "False"
             logger.warning("record_face tool called with unknown username")
@@ -151,7 +138,7 @@ def handle_tool_call(tool_call, context_data):
         username = args.get("username", "Desconocido")
         if username != "Desconocido":
             result = "True"
-            robot_action = {"action": "set_username", "username": args["username"]}
+            robot_action = {"action": "set_username", "username": user_store.canonical_username(args["username"])}
         else:
             result = "False"
             logger.warning("set_username tool called with unknown username")
@@ -232,7 +219,7 @@ def _apply_identity_switch(robot_context, context_data):
             and name_ok
             and not proactive_question  # Other proactive flows have their own tools
             and current_username not in (None, "", "Desconocido")  # Other user was recognized
-            and new_username.lower() != current_username.lower()
+            and user_store.normalize_name(new_username) != user_store.normalize_name(current_username)
         )
 
     if not valid:
@@ -240,7 +227,7 @@ def _apply_identity_switch(robot_context, context_data):
         return
 
     # Reuse the stored spelling if the user already exists ("paco" -> "Paco")
-    new_username = next((u for u in load_json(DEFAULT_FULL_CONVERSATIONS_FILE, {}) if u.lower() == new_username.lower()), new_username)
+    new_username = user_store.canonical_username(new_username)
     logger.info(f"Username set from JSON action :: {current_username} -> {new_username} (proactive_question={proactive_question})")
     robot_context.update({"action": "set_username", "username": new_username})
 

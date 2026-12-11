@@ -1,6 +1,7 @@
-import json
 import logging
 from datetime import datetime, timedelta
+
+from .cloud import user_store
 
 
 class ProactiveService:
@@ -17,11 +18,9 @@ class ProactiveService:
 
         self.next_close_face_question_time = {}
         try:
-            with open('files/memory/conversations_db.json', "r", encoding="utf-8") as file:
-                users = list(json.load(file).keys())
-                self.next_close_face_question_time = {user: datetime.now() for user in users}
-        except (FileNotFoundError, json.JSONDecodeError):
-            pass
+            self.next_close_face_question_time = {user: datetime.now() for user in user_store.list_users()}
+        except Exception as e:
+            self.logger.warning(f'Could not load the list of known users. {str(e)}')
         self.logger.info(f"First how_are_you (close faces) set at {self.next_close_face_question_time}")
 
         self.logger.info('Ready')
