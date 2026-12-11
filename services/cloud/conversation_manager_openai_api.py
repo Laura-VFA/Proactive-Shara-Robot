@@ -24,6 +24,7 @@ DEFAULT_UNKNOWN_CONVERSATIONS_FILE = "files/memory/conversations_unknown_db.json
 prev_current_conversations = []  # Persisted context loaded for the active known user.
 current_conversation = []  # In-memory messages for the active conversation to be dumped later.
 user_summary = ""  # User profile summary loaded for the active known user.
+session_id = ""  # Start time of the active conversation. Only stored with the messages when saving (not sent to the API).
 
 
 # Load prompt from file
@@ -116,8 +117,10 @@ def save_conversation_history(
 # Clear conversation history in-RAM (temporal context conversation)
 def clear_conversation_history():
     with conversation_state_lock:
+        global session_id
         prev_current_conversations.clear()
         current_conversation.clear()
+        session_id = ""  # The next message starts a new conversation
 
 
 shara_prompt = load_prompt()
@@ -162,6 +165,11 @@ def handle_tool_call(tool_call, context_data):
 def build_messages(input_text, context_data):
     """Build messages with conversation history."""
 
+    global session_id
+    is_first_message = not current_conversation 
+    if is_first_message:  # First message since the last clear: a new conversation starts
+        session_id = f'ID_{datetime.now().strftime("%d-%m-%Y_%H%M%S")}'
+
     messages = [{"role": "developer", "content": shara_prompt}]
 
     # Inject user summary as high-priority context when available.
@@ -176,6 +184,7 @@ def build_messages(input_text, context_data):
                 **context_data,
                 "user_input": input_text,
                 "timestamp": datetime.now().strftime("%d-%m-%Y %H:%M"),
+                **({"session_id": session_id} if is_first_message else {}), # add session_id only for the first message of a conversation
             },
             ensure_ascii=False,
         ),
@@ -200,6 +209,40 @@ def get_tools_for_context(context_data):
         tools_to_use = [t for t in tools if t["function"]["name"] == "set_username"]
 
     return tools_to_use
+
+
+def _apply_identity_switch(robot_context, context_data):
+    """The model can return "action": "set_username" + "username" in its JSON (handled by main.py like the tool-based set_username).
+    Two valid cases:
+      - Proactive 'casual_ask_known_username' (proactive question without user recognition): the user says their name -> plain assignment.
+      - Face recognition failed (a wrong person was recognized): the user says they are not that person and gives their name.
+    Anything else is dropped. Tool actions are merged afterwards, so they are not affected."""
+    action = robot_context.pop("action", None)
+    new_username = str(robot_context.pop("username", None) or "").strip()
+    current_username = context_data.get("username")
+    proactive_question = context_data.get("proactive_question")
+
+    name_ok = new_username not in ("", "Desconocido")  # main.py would execute any other action the model makes up
+
+    if proactive_question == "casual_ask_known_username":
+        valid = action == "set_username" and name_ok
+    else:
+        valid = (
+            action == "set_username"
+            and name_ok
+            and not proactive_question  # Other proactive flows have their own tools
+            and current_username not in (None, "", "Desconocido")  # Other user was recognized
+            and new_username.lower() != current_username.lower()
+        )
+
+    if not valid:
+        logger.warning(f"Invalid action ignored :: {action} {current_username} -> '{new_username}' (proactive_question={proactive_question})")
+        return
+
+    # Reuse the stored spelling if the user already exists ("paco" -> "Paco")
+    new_username = next((u for u in load_json(DEFAULT_FULL_CONVERSATIONS_FILE, {}) if u.lower() == new_username.lower()), new_username)
+    logger.info(f"Username set from JSON action :: {current_username} -> {new_username} (proactive_question={proactive_question})")
+    robot_context.update({"action": "set_username", "username": new_username})
 
 
 def _create_completion(completion_args):
@@ -263,6 +306,8 @@ def generate_response(input_text, context_data=None):
         robot_context = {}
 
     response_text = robot_context.pop("response", "").translate(str.maketrans("'", '"', "*_#"))
+    if robot_context.get("action") or "username" in robot_context:  # The model returned an action (set username / identity switch)
+        _apply_identity_switch(robot_context, context_data)
     robot_context = robot_context | robot_action
 
     return response_text, robot_context
