@@ -1,25 +1,28 @@
-import logging
-import os
-import re
-import threading
-import unicodedata
-
-from .utils import load_json, save_json
-
-
 """
 Per-user storage of the robot memory.
 
 Layout (one folder per user, so nobody has to load the history of everybody else):
 
   files/memory/users/<username>/
-      conversations.json          -> full conversation history of the user (never summarized or deleted)
-      current_conversations.json  -> messages not summarized yet (context for the LLM + input of the nightly summary)
-      summary.json                -> long-term memory summary of the user
+      conversations.jsonl          -> full conversation history of the user (never summarized or deleted)
+      current_conversations.jsonl  -> messages not summarized yet (context for the LLM + input of the nightly summary)
+      summary.json                 -> long-term memory summary of the user
+  files/memory/conversations_unknown.jsonl -> conversations without user -- ONLY FOR TESTING PURPOSES --
   files/memory/summary_state.json  -> global state of the summary updater ({"last_run": "DD-MM-YYYY HH:MM"})
+
+The conversation files are JSON Lines (one message per line): saving a conversation only appends lines at the end of
+the file, it does not read and rewrite the whole history.
 
 The list of users that have had conversations is simply the list of folders (see `list_users`).
 """
+
+import logging
+import os
+import re
+import threading
+import unicodedata
+
+from .utils import append_jsonl, load_json, load_jsonl, save_json, save_jsonl
 
 logger = logging.getLogger('UserStore')
 logger.setLevel(logging.DEBUG)
@@ -28,16 +31,17 @@ MEMORY_DIR = 'files/memory'
 USERS_DIR = os.path.join(MEMORY_DIR, 'users')
 STATE_FILE = os.path.join(MEMORY_DIR, 'summary_state.json')
 
-CONVERSATIONS_FILE = 'conversations.json'
-CURRENT_CONVERSATIONS_FILE = 'current_conversations.json'
+CONVERSATIONS_FILE = 'conversations.jsonl'
+CURRENT_CONVERSATIONS_FILE = 'current_conversations.jsonl'
 SUMMARY_FILE = 'summary.json'
+UNKNOWN_CONVERSATIONS_FILE = os.path.join(MEMORY_DIR, 'conversations_unknown.jsonl')
 
 _lock = threading.RLock()  # Read-modify-write operations on the files are not interleaved
 _ready = False
 
 
 # ---------------------------------------------------------------------------------------------
-# Paths
+# Names and paths
 # ---------------------------------------------------------------------------------------------
 def _encode_name(username):
     ''' Username -> safe folder name. Letters, digits, spaces, "_" and "-" are kept; any other character
@@ -61,63 +65,50 @@ def normalize_name(username):
     return ''.join(c for c in decomposed if not unicodedata.combining(c)).casefold()
 
 
-def _find_dir(username):
-    ''' Folder of the user. If the user already exists with another spelling ("María" vs "maria"), that folder is used. '''
+def _user_dirs():
+    users_dirs = []
+    if os.path.isdir(USERS_DIR):
+        users_dirs = sorted(d for d in os.listdir(USERS_DIR) if os.path.isdir(os.path.join(USERS_DIR, d)))
+    return users_dirs
+
+
+def _match_dir(username):
+    ''' Existing folder of the user, whatever the spelling ("María" vs "maria"). None if the user does not exist. '''
     key = normalize_name(username)
-    for dirname in _user_dirs():
-        if normalize_name(_decode_name(dirname)) == key:
-            return dirname
-    return _encode_name(username)
+    return next((d for d in _user_dirs() if normalize_name(_decode_name(d)) == key), None)
+
+
+def _user_path(username, filename):
+    return os.path.join(USERS_DIR, _match_dir(username) or _encode_name(username), filename)
 
 
 def canonical_username(username):
     ''' Spelling with which the user is already stored (if any), otherwise the given name.
     Example: "maria" -> "María" if that folder exists. '''
     _ensure_ready()
-    name = str(username).strip()
-    if not name:
-        return name
-
-    key = normalize_name(name)
-    for dirname in _user_dirs():
-        stored = _decode_name(dirname)
-        if normalize_name(stored) == key:
-            return stored
-    return name
+    name = str(username).strip() if username else username
+    dirname = _match_dir(name) if name else None
+    return _decode_name(dirname) if dirname else name
 
 
-def _user_path(username, filename):
-    return os.path.join(USERS_DIR, _find_dir(username), filename)
+# ---------------------------------------------------------------------------------------------
+# Files
+# ---------------------------------------------------------------------------------------------
+def _ensure_ready():
+    ''' Create the users folder the first time the module is used. '''
+    global _ready
+
+    if not _ready:
+        with _lock:
+            if not _ready:
+                os.makedirs(USERS_DIR, exist_ok=True)
+                _ready = True
 
 
 def _write(username, filename, data):
     path = _user_path(username, filename)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     save_json(path, data)
-
-
-def _read_list(username, filename):
-    data = load_json(_user_path(username, filename), [])
-    return data if isinstance(data, list) else []
-
-
-def _user_dirs():
-    if not os.path.isdir(USERS_DIR):
-        return []
-    return sorted(d for d in os.listdir(USERS_DIR) if os.path.isdir(os.path.join(USERS_DIR, d)))
-
-
-def _ensure_ready():
-    ''' Create the users folder the first time the module is used. '''
-    global _ready
-    if _ready:
-        return
-
-    with _lock:
-        if _ready:
-            return
-        os.makedirs(USERS_DIR, exist_ok=True)
-        _ready = True
 
 
 # ---------------------------------------------------------------------------------------------
@@ -135,9 +126,7 @@ def list_users():
 def append_conversations(username, messages):
     _ensure_ready()
     with _lock:
-        history = _read_list(username, CONVERSATIONS_FILE)
-        history.extend(messages)
-        _write(username, CONVERSATIONS_FILE, history)
+        append_jsonl(_user_path(username, CONVERSATIONS_FILE), messages)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -146,40 +135,42 @@ def append_conversations(username, messages):
 def load_current_conversations(username):
     _ensure_ready()
     with _lock:
-        return _read_list(username, CURRENT_CONVERSATIONS_FILE)
+        return load_jsonl(_user_path(username, CURRENT_CONVERSATIONS_FILE))
 
 
 def append_current_conversations(username, messages):
     _ensure_ready()
     with _lock:
-        current = _read_list(username, CURRENT_CONVERSATIONS_FILE)
-        current.extend(messages)
-        _write(username, CURRENT_CONVERSATIONS_FILE, current)
+        append_jsonl(_user_path(username, CURRENT_CONVERSATIONS_FILE), messages)
 
 
 def users_with_current_conversations():
     ''' Usernames that have messages waiting to be summarized. '''
     _ensure_ready()
-    users = []
     with _lock:
-        for dirname in _user_dirs():
-            username = _decode_name(dirname)
-            if _read_list(username, CURRENT_CONVERSATIONS_FILE):
-                users.append(username)
-    return users
+        usernames = [_decode_name(d) for d in _user_dirs()]
+        return [username for username in usernames if load_jsonl(_user_path(username, CURRENT_CONVERSATIONS_FILE))]
 
 
 def remove_first_current_conversations(username, count):
     ''' Remove the first `count` messages (the ones already summarized), keeping any message that arrived later. '''
     _ensure_ready()
     with _lock:
-        remaining = _read_list(username, CURRENT_CONVERSATIONS_FILE)[count:]
+        path = _user_path(username, CURRENT_CONVERSATIONS_FILE)
+        remaining = load_jsonl(path)[count:]
         if remaining:
-            _write(username, CURRENT_CONVERSATIONS_FILE, remaining)
-        else:
-            path = _user_path(username, CURRENT_CONVERSATIONS_FILE)
-            if os.path.exists(path):
-                os.remove(path)
+            save_jsonl(path, remaining)
+        elif os.path.exists(path):
+            os.remove(path)
+
+
+# ---------------------------------------------------------------------------------------------
+# Conversations without user -- ONLY FOR TESTING PURPOSES --
+# ---------------------------------------------------------------------------------------------
+def append_unknown_conversations(messages):
+    _ensure_ready()
+    with _lock:
+        append_jsonl(UNKNOWN_CONVERSATIONS_FILE, messages)
 
 
 # ---------------------------------------------------------------------------------------------

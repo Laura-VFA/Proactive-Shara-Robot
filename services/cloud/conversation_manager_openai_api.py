@@ -6,7 +6,6 @@ from threading import Lock
 from openai import OpenAI
 
 from . import user_store
-from .utils import load_json, save_json
 
 
 logger = logging.getLogger('ConversationManager')
@@ -17,7 +16,6 @@ conversation_state_lock = Lock() # Lock to ensure thread-safe access to conversa
 
 DEFAULT_PROMPT_FILE = "files/shara_prompt.txt"
 DEFAULT_TOOLS_FILE = "files/tools_config.json"
-DEFAULT_UNKNOWN_CONVERSATIONS_FILE = "files/memory/conversations_unknown_db.json"
 
 # Only the tool needed by each proactive question is offered to the model
 TOOL_BY_PROACTIVE_QUESTION = {
@@ -91,17 +89,14 @@ def load_conversation_history(username):
             prev_current_conversations = []
 
 
-def _save_unknown_user_conversation(unknown_filename):
+def _save_unknown_user_conversation():
     ''' Save conversation history to unknown user database. -- ONLY FOR TESTING PURPOSES -- '''
-    conversation = load_json(unknown_filename, [])
-
-    conversation.extend(current_conversation)
-    save_json(unknown_filename, conversation)
+    user_store.append_unknown_conversations(current_conversation)
     logger.info(f"Saved {len(current_conversation)} messages to unknown users database")
 
 
 # Save conversation messages to the user files (or unknown db).
-def save_conversation_history(username, unknown_filename=DEFAULT_UNKNOWN_CONVERSATIONS_FILE):
+def save_conversation_history(username):
     with conversation_state_lock:
         if current_conversation:  # Save only if there are messages to persist
             if username:  # Save conversation history only if username is provided
@@ -113,7 +108,7 @@ def save_conversation_history(username, unknown_filename=DEFAULT_UNKNOWN_CONVERS
                 logger.info(f"Saved {len(current_conversation)} messages for {username}")
 
             else:
-                _save_unknown_user_conversation(unknown_filename)
+                _save_unknown_user_conversation()
 
 
 # Clear conversation history in-RAM (temporal context conversation)
@@ -248,7 +243,7 @@ def _validate_model_action(robot_context, context_data):
         if _is_valid_identity_switch(action, new_username, context_data):
             # Reuse the stored spelling if the user already exists ("paco" -> "Paco")
             new_username = user_store.canonical_username(new_username)
-            logger.info(f"Username set from JSON action (LLM) :: {context_data.get('username')} -> {new_username} (proactive_question={context_data.get('proactive_question')})")
+            logger.info(f"Username set from JSON (LLM) action :: {context_data.get('username')} -> {new_username} (proactive_question={context_data.get('proactive_question')})")
             robot_context.update({"action": "set_username", "username": new_username})
 
         else:
