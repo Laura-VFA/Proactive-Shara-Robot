@@ -19,6 +19,12 @@ DEFAULT_PROMPT_FILE = "files/shara_prompt.txt"
 DEFAULT_TOOLS_FILE = "files/tools_config.json"
 DEFAULT_UNKNOWN_CONVERSATIONS_FILE = "files/memory/conversations_unknown_db.json"
 
+# Only the tool needed by each proactive question is offered to the model
+TOOL_BY_PROACTIVE_QUESTION = {
+    "who_are_you_response": "record_face",
+    "casual_ask_known_username": "set_username",
+}
+
 prev_current_conversations = []  # Persisted context loaded for the active known user.
 current_conversation = []  # In-memory messages for the active conversation to be dumped later.
 user_summary = ""  # User profile summary loaded for the active known user.
@@ -37,6 +43,13 @@ def load_tools(filename=DEFAULT_TOOLS_FILE):
         return json.load(file)
 
 
+shara_prompt = load_prompt()
+tools = load_tools()
+
+
+# ---------------------------------------------------------------------------------------------
+# Conversation memory (user summary + current conversations)
+# ---------------------------------------------------------------------------------------------
 def load_user_summary(username):
     summary = ""
 
@@ -78,11 +91,17 @@ def load_conversation_history(username):
             prev_current_conversations = []
 
 
-# Save conversation messages to full db and current-context db (or unknown db).
-def save_conversation_history(
-    username,
-    unknown_filename=DEFAULT_UNKNOWN_CONVERSATIONS_FILE,
-):
+def _save_unknown_user_conversation(unknown_filename):
+    ''' Save conversation history to unknown user database. -- ONLY FOR TESTING PURPOSES -- '''
+    conversation = load_json(unknown_filename, [])
+
+    conversation.extend(current_conversation)
+    save_json(unknown_filename, conversation)
+    logger.info(f"Saved {len(current_conversation)} messages to unknown users database")
+
+
+# Save conversation messages to the user files (or unknown db).
+def save_conversation_history(username, unknown_filename=DEFAULT_UNKNOWN_CONVERSATIONS_FILE):
     with conversation_state_lock:
         if current_conversation:  # Save only if there are messages to persist
             if username:  # Save conversation history only if username is provided
@@ -93,25 +112,36 @@ def save_conversation_history(
                 save_current_conversations_db(username, current_conversation)
                 logger.info(f"Saved {len(current_conversation)} messages for {username}")
 
-            else:  # Save conversation history to unknown user database. -- ONLY FOR TESTING PURPOSES --
-                conversation = load_json(unknown_filename, [])
-
-                conversation.extend(current_conversation)
-                save_json(unknown_filename, conversation)
-                logger.info(f"Saved {len(current_conversation)} messages to unknown users database")
+            else:
+                _save_unknown_user_conversation(unknown_filename)
 
 
 # Clear conversation history in-RAM (temporal context conversation)
 def clear_conversation_history():
+    global session_id
+
     with conversation_state_lock:
-        global session_id
         prev_current_conversations.clear()
         current_conversation.clear()
         session_id = ""  # The next message starts a new conversation
 
 
-shara_prompt = load_prompt()
-tools = load_tools()
+# ---------------------------------------------------------------------------------------------
+# Tools
+# ---------------------------------------------------------------------------------------------
+def _username_action(action, args):
+    """Result of a tool that gives the robot a username. Returns (tool result, robot action)."""
+    username = args.get("username", "Desconocido")
+
+    if username != "Desconocido":
+        result = "True"
+        robot_action = {"action": action, "username": user_store.canonical_username(username)}  # Reuse the stored spelling ("paco" -> "Paco")
+    else:
+        result = "False"
+        robot_action = {}
+        logger.warning(f"{action} tool called with unknown username")
+
+    return result, robot_action
 
 
 def handle_tool_call(tool_call, context_data):
@@ -126,22 +156,10 @@ def handle_tool_call(tool_call, context_data):
     robot_action = {}
 
     if tool_name == "record_face" and context_data.get("proactive_question") == "who_are_you_response":
-        username = args.get("username", "Desconocido")
-        if username != "Desconocido":
-            result = "True"
-            robot_action = {"action": "record_face", "username": user_store.canonical_username(args["username"])}
-        else:
-            result = "False"
-            logger.warning("record_face tool called with unknown username")
+        result, robot_action = _username_action("record_face", args)
 
     elif tool_name == "set_username":
-        username = args.get("username", "Desconocido")
-        if username != "Desconocido":
-            result = "True"
-            robot_action = {"action": "set_username", "username": user_store.canonical_username(args["username"])}
-        else:
-            result = "False"
-            logger.warning("set_username tool called with unknown username")
+        result, robot_action = _username_action("set_username", args)
 
     else:
         logger.warning(f"Tool call '{tool_name}' ignored (unknown tool or invalid context)")
@@ -149,11 +167,21 @@ def handle_tool_call(tool_call, context_data):
     return result, robot_action
 
 
+def get_tools_for_context(context_data):
+    """Return tools to use based on context data."""
+    # Filter who_are_you proactive question (avoid unnecessary record_face tool)
+    tool_name = TOOL_BY_PROACTIVE_QUESTION.get(context_data.get("proactive_question", None))
+    return [t for t in tools if t["function"]["name"] == tool_name]
+
+
+# ---------------------------------------------------------------------------------------------
+# Messages
+# ---------------------------------------------------------------------------------------------
 def build_messages(input_text, context_data):
     """Build messages with conversation history."""
 
     global session_id
-    is_first_message = not current_conversation 
+    is_first_message = not current_conversation
     if is_first_message:  # First message since the last clear: a new conversation starts
         session_id = f'ID_{datetime.now().strftime("%d-%m-%Y_%H%M%S")}'
 
@@ -183,55 +211,53 @@ def build_messages(input_text, context_data):
     return messages
 
 
-def get_tools_for_context(context_data):
-    """Return tools to use based on context data."""
-    # Filter who_are_you proactive question (avoid unnecessary record_face tool)
-    pq = context_data.get("proactive_question", None)
-    tools_to_use = []
-
-    if pq == "who_are_you_response":
-        tools_to_use = [t for t in tools if t["function"]["name"] == "record_face"]
-
-    elif pq == "casual_ask_known_username":
-        tools_to_use = [t for t in tools if t["function"]["name"] == "set_username"]
-
-    return tools_to_use
-
-
-def _apply_identity_switch(robot_context, context_data):
-    """The model can return "action": "set_username" + "username" in its JSON (handled by main.py like the tool-based set_username).
-    Two valid cases:
+# ---------------------------------------------------------------------------------------------
+# Identity switch proposed by the model in its JSON answer
+# ---------------------------------------------------------------------------------------------
+def _is_valid_identity_switch(action, new_username, context_data):
+    """Valid cases:
       - Proactive 'casual_ask_known_username' (proactive question without user recognition): the user says their name -> plain assignment.
-      - Face recognition failed (a wrong person was recognized): the user says they are not that person and gives their name.
-    Anything else is dropped. Tool actions are merged afterwards, so they are not affected."""
-    action = robot_context.pop("action", None)
-    new_username = str(robot_context.pop("username", None) or "").strip()
+      - Face recognition failed (a wrong person was recognized): the user says they are not that person and gives their name."""
     current_username = context_data.get("username")
     proactive_question = context_data.get("proactive_question")
 
-    name_ok = new_username not in ("", "Desconocido")  # main.py would execute any other action the model makes up
+    is_set_username = action == "set_username" and new_username not in ("", "Desconocido")  # main.py would execute any other action the model makes up
 
     if proactive_question == "casual_ask_known_username":
-        valid = action == "set_username" and name_ok
+        valid = is_set_username
     else:
         valid = (
-            action == "set_username"
-            and name_ok
+            is_set_username
             and not proactive_question  # Other proactive flows have their own tools
             and current_username not in (None, "", "Desconocido")  # Other user was recognized
             and user_store.normalize_name(new_username) != user_store.normalize_name(current_username)
         )
 
-    if not valid:
-        logger.warning(f"Invalid action ignored :: {action} {current_username} -> '{new_username}' (proactive_question={proactive_question})")
-        return
-
-    # Reuse the stored spelling if the user already exists ("paco" -> "Paco")
-    new_username = user_store.canonical_username(new_username)
-    logger.info(f"Username set from JSON action :: {current_username} -> {new_username} (proactive_question={proactive_question})")
-    robot_context.update({"action": "set_username", "username": new_username})
+    return valid
 
 
+def _validate_model_action(robot_context, context_data):
+    """The model can return "action": "set_username" + "username" in its JSON (handled by main.py like the tool-based set_username).
+    Any action or username that is not a valid identity switch is dropped (main.py would execute any action).
+    Tool actions are merged afterwards, so they are not affected.
+    Nothing happens if the model returned neither an action nor a username."""
+    if robot_context.get("action") or "username" in robot_context:
+        action = robot_context.pop("action", None)
+        new_username = str(robot_context.pop("username", None) or "").strip()
+
+        if _is_valid_identity_switch(action, new_username, context_data):
+            # Reuse the stored spelling if the user already exists ("paco" -> "Paco")
+            new_username = user_store.canonical_username(new_username)
+            logger.info(f"Username set from JSON action (LLM) :: {context_data.get('username')} -> {new_username} (proactive_question={context_data.get('proactive_question')})")
+            robot_context.update({"action": "set_username", "username": new_username})
+
+        else:
+            logger.warning(f"Invalid action ignored :: {action} {context_data.get('username')} -> '{new_username}' (proactive_question={context_data.get('proactive_question')})")
+
+
+# ---------------------------------------------------------------------------------------------
+# LLM
+# ---------------------------------------------------------------------------------------------
 def _create_completion(completion_args):
     try:
         return client.chat.completions.create(**completion_args)
@@ -240,28 +266,27 @@ def _create_completion(completion_args):
         raise
 
 
-def generate_response(input_text, context_data=None):
-    """Generate response from user input, context data, and conversation history."""
-
-    if context_data is None:
-        context_data = {}
-
-    with conversation_state_lock:
-        messages = build_messages(input_text, context_data)
-        tools_to_use = get_tools_for_context(context_data)
-
+def _build_completion_args(messages, tools_to_use):
     completion_args = {
-        "model": "gpt-6-luna", 
+        "model": "gpt-6-luna",
         "response_format": {"type": "json_object"},
         "store": True,
         "reasoning_effort": "low", # TODO check if medium better
         "messages": messages,
     }
+
     if tools_to_use:  # Only add 'tools' if there are tools available
         completion_args["tools"] = tools_to_use
         completion_args["reasoning_effort"] = "none" # gpt-6 does not allow reasoning with tool calls
 
+    return completion_args
+
+
+def _complete_with_tools(completion_args, context_data):
+    """Ask the model and, if it calls a tool, answer the call and ask again. Returns (response, robot action of the tool)."""
+    messages = completion_args["messages"]
     robot_action = {}
+
     response = _create_completion(completion_args)
 
     if response.choices[0].message.tool_calls:
@@ -279,6 +304,35 @@ def generate_response(input_text, context_data=None):
 
         response = _create_completion(completion_args)
 
+    return response, robot_action
+
+
+def _parse_robot_context(response_text, context_data):
+    ''' The model answers a JSON with the text to say and the robot context (mood, continue, action...).
+    Any action it asks for in the JSON is validated here, so only a valid username switch reaches main.py. '''
+    try:
+        robot_context = json.loads(response_text)
+    except json.JSONDecodeError:
+        logger.error(f"LLM response is not valid JSON :: {response_text}")
+        robot_context = {}
+
+    _validate_model_action(robot_context, context_data)
+
+    return robot_context
+
+
+def generate_response(input_text, context_data=None):
+    """Generate response from user input, context data, and conversation history."""
+
+    if context_data is None:
+        context_data = {}
+
+    with conversation_state_lock:
+        messages = build_messages(input_text, context_data)
+        tools_to_use = get_tools_for_context(context_data)
+
+    response, robot_action = _complete_with_tools(_build_completion_args(messages, tools_to_use), context_data)
+
     # Extract response text from OpenAI response
     response_text = response.choices[0].message.content
 
@@ -286,15 +340,7 @@ def generate_response(input_text, context_data=None):
         # Add response to conversation history
         current_conversation.append({"role": "assistant", "content": response_text})
 
-    try:
-        robot_context = json.loads(response_text)
-    except json.JSONDecodeError:
-        logger.error(f"LLM response is not valid JSON :: {response_text}")
-        robot_context = {}
-
+    robot_context = _parse_robot_context(response_text, context_data)
     response_text = robot_context.pop("response", "").translate(str.maketrans("'", '"', "*_#"))
-    if robot_context.get("action") or "username" in robot_context:  # The model returned an action (set username / identity switch)
-        _apply_identity_switch(robot_context, context_data)
-    robot_context = robot_context | robot_action
 
-    return response_text, robot_context
+    return response_text, robot_context | robot_action

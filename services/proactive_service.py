@@ -4,6 +4,11 @@ from datetime import datetime, timedelta
 from .cloud import user_store
 
 
+def _is_due(alarm_time):
+    ''' True if the alarm time has already passed '''
+    return (alarm_time - datetime.now()).total_seconds() <= 0
+
+
 class ProactiveService:
     def __init__(self, callback) -> None:
         self.logger = logging.getLogger('Proactive')
@@ -25,16 +30,16 @@ class ProactiveService:
 
         self.logger.info('Ready')
 
-    
+
     def update(self, type, subtype, args={}):
         self.logger.info(f"Update {type}::{subtype} - {args}")
 
         if type == 'sensor':
             if subtype == 'presence':
                 # Timeout, ask 'How are you?'
-                if (self.next_presence_question_time - datetime.now()).total_seconds() <= 0: 
+                if _is_due(self.next_presence_question_time):
                     self.callback('ask_how_are_you', {'type': 'presence'})
-                
+
             elif subtype == 'close_face_recognized':
                 # Timeout, ask 'How are you? to specific user'
                 username = args.get('username')
@@ -43,8 +48,8 @@ class ProactiveService:
                     if username not in self.next_close_face_question_time:
                         self.next_close_face_question_time[username] = datetime.now()
                         self.logger.info(f"New user detected: {username}. Timer initialized at {self.next_close_face_question_time[username]}")
-                    
-                    if (self.next_close_face_question_time[username] - datetime.now()).total_seconds() <= 0: 
+
+                    if _is_due(self.next_close_face_question_time[username]):
                         self.callback('ask_how_are_you', {'type': 'close_face_recognized', 'username': username})
 
             elif subtype == 'unknown_face': # Ask new user's name
@@ -61,7 +66,7 @@ class ProactiveService:
                 if username: # Set new alarm for close face (specific user) 30 minute later
                     self.next_close_face_question_time[username] = datetime.now() + timedelta(minutes=30)
                     self.logger.info(f"Next how_are_you - close_face_recognized ({username}) set at {self.next_close_face_question_time}")
-                
+
                 else: # Postpone all the known users alarms 10 minutes later (just in case the user doesn't want to talk after presece proactive question and the user is still there)
                     self.logger.info(f"Postponing all the known users alarms 10 minutes later")
                     for user in self.next_close_face_question_time.keys():
@@ -73,9 +78,9 @@ class ProactiveService:
             if subtype == 'how_are_you':
                 self.logger.info(f"{subtype} - {args} proactive question asked")
 
-            elif subtype == 'who_are_you': 
+            elif subtype == 'who_are_you':
                 pass
-            
+
             elif subtype == 'recorded_face': # add new user to the list of users (proactive question alarm)
                 username = args.get('username')
                 if username:

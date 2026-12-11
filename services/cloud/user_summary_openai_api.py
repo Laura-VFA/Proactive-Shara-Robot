@@ -1,13 +1,3 @@
-import copy
-import json
-import logging
-
-from datetime import datetime
-from openai import OpenAI
-
-from .utils import load_json, save_json
-
-
 """
 User memory summary.
 
@@ -24,6 +14,15 @@ Memory structure (see `empty_summary`):
   ongoing_topics -> open situations with a status ("dolor de espalda": improving)
   recent_events -> things that happened on a date ("Jugó a Magic con amigos")
 """
+
+import copy
+import json
+import logging
+
+from datetime import datetime
+from openai import OpenAI
+
+from .utils import load_json, save_json
 
 client = OpenAI(timeout=240, max_retries=2)  # 4 min per attempt; transient errors are retried by the client
 logger = logging.getLogger("UserSummaryUpdater")
@@ -79,12 +78,17 @@ def empty_summary():
     }
 
 
+# ---------------------------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------------------------
 def _parse_date(value):
     """Convert "07-12-2026" (or "07-12-2026 10:14", only the first 10 characters count) to a datetime. None if it is not a valid date."""
+    parsed = None
     try:
-        return datetime.strptime(str(value).strip()[:10], DATE_FORMAT)
+        parsed = datetime.strptime(str(value).strip()[:10], DATE_FORMAT)
     except ValueError:
-        return None
+        pass
+    return parsed
 
 
 def _valid_date(value, default):
@@ -108,8 +112,11 @@ def _merge_defaults(default, value):
     Example: _merge_defaults({"a": [], "b": ""}, {"a": [1], "x": 5}) -> {"a": [1], "b": ""}"""
     if isinstance(default, dict) and default:
         value = value if isinstance(value, dict) else {}
-        return {key: _merge_defaults(sub_default, value.get(key)) for key, sub_default in default.items()}
-    return copy.deepcopy(value) if isinstance(value, type(default)) else copy.deepcopy(default)
+        merged = {key: _merge_defaults(sub_default, value.get(key)) for key, sub_default in default.items()}
+    else:
+        merged = copy.deepcopy(value) if isinstance(value, type(default)) else copy.deepcopy(default)
+
+    return merged
 
 
 def _next_id(prefix, items):
@@ -119,34 +126,12 @@ def _next_id(prefix, items):
     return f"{prefix}_{max(numbers, default=0) + 1:03d}"
 
 
-def _complete_item(section, item, today):
-    """Fill defaults and sanitize an item of an ITEM_LISTS section. Raises ValueError if it is not valid.
-    The model may leave fields out or write them badly; this makes the stored item always complete.
-    Example (recent_events): {"note": "Jugó a Magic"} on 07-12-2026
-        -> {"note": "Jugó a Magic", "date": "07-12-2026", "last_mentioned": "07-12-2026", "importance": "medium"}"""
-    if section == "ongoing_topics":
-        if not str(item.get("topic", "")).strip():
-            raise ValueError("topic is required")
-        if item.setdefault("status", "active") not in TOPIC_STATUSES:
-            raise ValueError(f"invalid status {item['status']}")
-        item["last_mentioned"] = _valid_date(item.get("last_mentioned"), today)
-        item["since"] = _valid_date(item.get("since"), item["last_mentioned"])
-        item["note"] = str(item.get("note", "")).strip()
-        item["follow_up"] = bool(item.get("follow_up", False))
-
-    elif section == "recent_events":
-        if not str(item.get("note", "")).strip():
-            raise ValueError("note is required")
-        item["date"] = _valid_date(item.get("date"), today)
-        item["last_mentioned"] = _valid_date(item.get("last_mentioned"), item["date"])
-        if item.get("importance") not in IMPORTANCE_RANK:
-            item["importance"] = "medium"
-
-    else:  # profile.relationships
-        for field in ("relation", "name", "note"):
-            item[field] = str(item.get(field, "")).strip()
-
-    return item
+def _as_text(value):
+    """Return the value as clean text. Raises ValueError if it is empty (the operation will be skipped)."""
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        raise ValueError("empty value")
+    return text
 
 
 def normalize_summary(summary):
@@ -154,12 +139,122 @@ def normalize_summary(summary):
     return _merge_defaults(empty_summary(), summary if isinstance(summary, dict) else {})
 
 
-def _as_text(value):
-    """Return the value as clean text. Raises ValueError if it is empty (the operation will be skipped)."""
-    text = str(value).strip() if value is not None else ""
-    if not text:
-        raise ValueError("empty value")
-    return text
+# ---------------------------------------------------------------------------------------------
+# Items of the ITEM_LISTS sections
+# ---------------------------------------------------------------------------------------------
+def _complete_topic(item, today):
+    if not str(item.get("topic", "")).strip():
+        raise ValueError("topic is required")
+    if item.setdefault("status", "active") not in TOPIC_STATUSES:
+        raise ValueError(f"invalid status {item['status']}")
+    item["last_mentioned"] = _valid_date(item.get("last_mentioned"), today)
+    item["since"] = _valid_date(item.get("since"), item["last_mentioned"])
+    item["note"] = str(item.get("note", "")).strip()
+    item["follow_up"] = bool(item.get("follow_up", False))
+
+
+def _complete_event(item, today):
+    if not str(item.get("note", "")).strip():
+        raise ValueError("note is required")
+    item["date"] = _valid_date(item.get("date"), today)
+    item["last_mentioned"] = _valid_date(item.get("last_mentioned"), item["date"])
+    if item.get("importance") not in IMPORTANCE_RANK:
+        item["importance"] = "medium"
+
+
+def _complete_relationship(item):
+    for field in ("relation", "name", "note"):
+        item[field] = str(item.get(field, "")).strip()
+
+
+def _complete_item(section, item, today):
+    """Fill defaults and sanitize an item of an ITEM_LISTS section. Raises ValueError if it is not valid.
+    The model may leave fields out or write them badly; this makes the stored item always complete.
+    Example (recent_events): {"note": "Jugó a Magic"} on 07-12-2026
+        -> {"note": "Jugó a Magic", "date": "07-12-2026", "last_mentioned": "07-12-2026", "importance": "medium"}"""
+    if section == "ongoing_topics":
+        _complete_topic(item, today)
+    elif section == "recent_events":
+        _complete_event(item, today)
+    else:  # profile.relationships
+        _complete_relationship(item)
+
+    return item
+
+
+def _add_item(container, section, prefix, allowed_fields, value, today):
+    if not isinstance(value, dict):
+        raise ValueError("value must be an object")
+
+    item = {key: val for key, val in value.items() if key in allowed_fields}  # ignore fields the model invented
+    item = _complete_item(section, item, today)
+    item["id"] = _next_id(prefix, container)  # the id is always assigned by code, never by the model
+    container.append(item)
+
+
+def _update_item(item, section, allowed_fields, value, today):
+    if not isinstance(value, dict):
+        raise ValueError("value must be an object")
+
+    # Partial update: start from the current item and overwrite only the fields the model sent.
+    # Note that a field is replaced as a whole: a new "note" does not append to the old one.
+    candidate = {**item, **{key: val for key, val in value.items() if key in allowed_fields}}
+    item.update(_complete_item(section, candidate, today))
+
+
+# ---------------------------------------------------------------------------------------------
+# Operations (one function per kind of section, see the constants at the top)
+# ---------------------------------------------------------------------------------------------
+def _apply_scalar_operation(summary, section, kind, target, value):
+    """e.g. portrait.emotional_state: UPDATE overwrites it, DELETE empties it"""
+    if target not in SCALAR_FIELDS[section]:
+        raise ValueError(f"unknown field '{target}'")
+    _get_container(summary, section)[target] = "" if kind == "DELETE" else _as_text(value)
+
+
+def _apply_dict_operation(summary, section, kind, target, value):
+    """e.g. favorites: ADD and UPDATE both set the key, DELETE removes it"""
+    container = _get_container(summary, section)
+    if not target:
+        raise ValueError("missing id")
+
+    if kind == "DELETE":
+        container.pop(target)
+    else:
+        container[target] = _as_text(value)
+
+
+def _apply_string_list_operation(summary, section, kind, target, value):
+    """e.g. hobbies: entries have no id, so UPDATE / DELETE need their EXACT text as id"""
+    container = _get_container(summary, section)
+
+    if kind == "ADD":
+        text = _as_text(value)
+        if text not in container:  # never duplicate an identical text
+            container.append(text)
+    elif kind == "UPDATE":
+        container[container.index(target)] = _as_text(value)
+    else:
+        container.remove(target)
+
+
+def _apply_item_list_operation(summary, section, kind, target, value, today):
+    """e.g. recent_events: list of objects, each with an id like "ev_003" """
+    prefix, allowed_fields = ITEM_LISTS[section]
+    container = _get_container(summary, section)
+
+    if kind == "ADD":
+        _add_item(container, section, prefix, allowed_fields, value, today)
+    else:
+        # UPDATE / DELETE: look for the existing entry by id
+        item = next((i for i in container if i["id"] == target), None)
+        if item is None:
+            raise KeyError(f"id '{target}' not found in {section}")
+
+        if kind == "DELETE":
+            container.remove(item)
+        else:
+            _update_item(item, section, allowed_fields, value, today)
 
 
 def _apply_operation(summary, operation, today):
@@ -173,68 +268,23 @@ def _apply_operation(summary, operation, today):
       {"op": "NOOP", "reason": "ya está recogido"}  -> nothing happens
     """
     kind = str(operation.get("op", "")).upper()
-    if kind == "NOOP":
-        return
-    if kind not in ("ADD", "UPDATE", "DELETE"):
+    if kind not in ("ADD", "UPDATE", "DELETE", "NOOP"):
         raise ValueError(f"unknown op '{kind}'")
 
-    section, target, value = operation.get("section"), operation.get("id"), operation.get("value")
+    if kind != "NOOP":
+        section, target, value = operation.get("section"), operation.get("id"), operation.get("value")
 
-    # One branch per kind of section (see the constants at the top)
-    if section in SCALAR_FIELDS:  # e.g. portrait.emotional_state: UPDATE overwrites it, DELETE empties it
-        if target not in SCALAR_FIELDS[section]:
-            raise ValueError(f"unknown field '{target}'")
-        _get_container(summary, section)[target] = "" if kind == "DELETE" else _as_text(value)
-
-    elif section in DICT_SECTIONS:  # e.g. favorites: ADD and UPDATE both set the key, DELETE removes it
-        container = _get_container(summary, section)
-        if not target:
-            raise ValueError("missing id")
-        if kind == "DELETE":
-            container.pop(target)
+        # One branch per kind of section (see the constants at the top)
+        if section in SCALAR_FIELDS:
+            _apply_scalar_operation(summary, section, kind, target, value)
+        elif section in DICT_SECTIONS:
+            _apply_dict_operation(summary, section, kind, target, value)
+        elif section in STRING_LISTS:
+            _apply_string_list_operation(summary, section, kind, target, value)
+        elif section in ITEM_LISTS:
+            _apply_item_list_operation(summary, section, kind, target, value, today)
         else:
-            container[target] = _as_text(value)
-
-    elif section in STRING_LISTS:  # e.g. hobbies: entries have no id, so UPDATE / DELETE need their EXACT text as id
-        container = _get_container(summary, section)
-        if kind == "ADD":
-            text = _as_text(value)
-            if text not in container:  # never duplicate an identical text
-                container.append(text)
-        elif kind == "UPDATE":
-            container[container.index(target)] = _as_text(value)
-        else:
-            container.remove(target)
-
-    elif section in ITEM_LISTS:  # e.g. recent_events: list of objects, each with an id like "ev_003"
-        prefix, allowed_fields = ITEM_LISTS[section]
-        container = _get_container(summary, section)
-
-        if kind == "ADD":
-            if not isinstance(value, dict):
-                raise ValueError("value must be an object")
-            item = {key: val for key, val in value.items() if key in allowed_fields}  # ignore fields the model invented
-            item = _complete_item(section, item, today)
-            item["id"] = _next_id(prefix, container)  # the id is always assigned by code, never by the model
-            container.append(item)
-            return
-
-        # UPDATE / DELETE: look for the existing entry by id
-        item = next((i for i in container if i["id"] == target), None)
-        if item is None:
-            raise KeyError(f"id '{target}' not found in {section}")
-        if kind == "DELETE":
-            container.remove(item)
-        else:
-            if not isinstance(value, dict):
-                raise ValueError("value must be an object")
-            # Partial update: start from the current item and overwrite only the fields the model sent.
-            # Note that a field is replaced as a whole: a new "note" does not append to the old one.
-            candidate = {**item, **{key: val for key, val in value.items() if key in allowed_fields}}
-            item.update(_complete_item(section, candidate, today))
-
-    else:
-        raise ValueError(f"unknown section '{section}'")
+            raise ValueError(f"unknown section '{section}'")
 
 
 def apply_operations(summary, operations, today, username=""):
@@ -248,11 +298,62 @@ def apply_operations(summary, operations, today, username=""):
             ops_logger.warning(f"[{username}] Operation skipped ({type(e).__name__}: {e}) :: {json.dumps(operation, ensure_ascii=False)}")
 
 
+# ---------------------------------------------------------------------------------------------
+# Forgetting
+# ---------------------------------------------------------------------------------------------
 def _age_days(item, fields, now):
     """Days since the most recent of the given date fields of an item (0 if none is a valid date).
     Example: item {"date": "01-11-2026", "last_mentioned": "05-12-2026"}, fields ("date", "last_mentioned"), now 07-12-2026 -> 2"""
     dates = [d for d in (_parse_date(item.get(field)) for field in fields) if d]
     return (now - max(dates)).days if dates else 0
+
+
+def _split_expired_events(events, now, username):
+    """Events that expired by age (the time counts from the latest of "date" and "last_mentioned").
+    Returns (kept events, removed entries)."""
+    kept, removed = [], []
+
+    for event in events:
+        ttl = EVENT_TTL_DAYS[event["importance"]]
+        if ttl is not None and _age_days(event, ("date", "last_mentioned"), now) > ttl:
+            ops_logger.info(f"[{username}] Event expired :: {json.dumps(event, ensure_ascii=False)}")
+            removed.append({"kind": "event", "reason": "expired", "item": event})
+        else:
+            kept.append(event)
+
+    return kept, removed
+
+
+def _cap_events(events, now, username):
+    """Cap on the number of events. It only applies to low/medium: "high" events (life milestones) are never dropped.
+    Returns (kept events, removed entries)."""
+    removed = []
+    milestones = [e for e in events if e["importance"] == "high"]
+    others = [e for e in events if e["importance"] != "high"]
+
+    if len(others) > MAX_EVENTS:  # Keep the most important, then the most recent
+        others.sort(key=lambda e: (IMPORTANCE_RANK[e["importance"]], _age_days(e, ("date", "last_mentioned"), now) * -1), reverse=True)
+        for event in others[MAX_EVENTS:]:
+            ops_logger.info(f"[{username}] Event dropped (limit {MAX_EVENTS}) :: {json.dumps(event, ensure_ascii=False)}")
+            removed.append({"kind": "event", "reason": "limit", "item": event})
+        others = others[:MAX_EVENTS]
+
+    return milestones + others, removed
+
+
+def _split_stale_topics(topics, now, username):
+    """Topics that were not mentioned for too long (resolved ones go first). Returns (kept topics, removed entries)."""
+    kept, removed = [], []
+
+    for topic in topics:
+        ttl = RESOLVED_TOPIC_TTL_DAYS if topic["status"] == "resolved" else TOPIC_TTL_DAYS
+        if _age_days(topic, ("last_mentioned",), now) > ttl:
+            ops_logger.info(f"[{username}] Topic expired :: {json.dumps(topic, ensure_ascii=False)}")
+            removed.append({"kind": "topic", "reason": "expired", "item": topic})
+        else:
+            kept.append(topic)
+
+    return kept, removed
 
 
 def prune_summary(summary, now, username=""):
@@ -264,42 +365,17 @@ def prune_summary(summary, now, username=""):
       - "high" event from 18-11-2026 -> kept, "high" never expires
       - "resolved" topic last mentioned 20-11-2026 (17 days > 7) -> removed, reason "expired"
     """
-    removed = []
-
     # 1. Events that expired by age (the time counts from the latest of "date" and "last_mentioned")
-    events = []
-    for event in summary["recent_events"]:
-        ttl = EVENT_TTL_DAYS[event["importance"]]
-        if ttl is not None and _age_days(event, ("date", "last_mentioned"), now) > ttl:
-            ops_logger.info(f"[{username}] Event expired :: {json.dumps(event, ensure_ascii=False)}")
-            removed.append({"kind": "event", "reason": "expired", "item": event})
-        else:
-            events.append(event)
+    events, expired_events = _split_expired_events(summary["recent_events"], now, username)
 
     # 2. Cap on the number of events. It only applies to low/medium: "high" events (life milestones) are never dropped
-    milestones = [e for e in events if e["importance"] == "high"]
-    others = [e for e in events if e["importance"] != "high"]
-    if len(others) > MAX_EVENTS:  # Keep the most important, then the most recent
-        others.sort(key=lambda e: (IMPORTANCE_RANK[e["importance"]], _age_days(e, ("date", "last_mentioned"), now) * -1), reverse=True)
-        for event in others[MAX_EVENTS:]:
-            ops_logger.info(f"[{username}] Event dropped (limit {MAX_EVENTS}) :: {json.dumps(event, ensure_ascii=False)}")
-            removed.append({"kind": "event", "reason": "limit", "item": event})
-        others = others[:MAX_EVENTS]
-    events = milestones + others
+    events, dropped_events = _cap_events(events, now, username)
     summary["recent_events"] = sorted(events, key=lambda e: _parse_date(e["date"]) or now)  # keep them in chronological order
 
     # 3. Topics that were not mentioned for too long (resolved ones go first)
-    topics = []
-    for topic in summary["ongoing_topics"]:
-        ttl = RESOLVED_TOPIC_TTL_DAYS if topic["status"] == "resolved" else TOPIC_TTL_DAYS
-        if _age_days(topic, ("last_mentioned",), now) > ttl:
-            ops_logger.info(f"[{username}] Topic expired :: {json.dumps(topic, ensure_ascii=False)}")
-            removed.append({"kind": "topic", "reason": "expired", "item": topic})
-        else:
-            topics.append(topic)
-    summary["ongoing_topics"] = topics
+    summary["ongoing_topics"], stale_topics = _split_stale_topics(summary["ongoing_topics"], now, username)
 
-    return removed
+    return expired_events + dropped_events + stale_topics
 
 
 def archive_memories(username, removed, today, filename=ARCHIVE_FILE):
@@ -307,15 +383,36 @@ def archive_memories(username, removed, today, filename=ARCHIVE_FILE):
     Example of what is stored in the file:
       {"Laura": [{"kind": "event", "reason": "expired", "item": {...the removed event...}, "archived_on": "07-12-2026"}]}
     """
-    if not removed:
-        return
+    if removed:
+        try:
+            archive = load_json(filename, {})
+            archive.setdefault(username, []).extend({**entry, "archived_on": today} for entry in removed)
+            save_json(filename, archive)
+        except Exception as e:  # The archive must never break the summary update
+            logger.warning(f"Could not archive {len(removed)} forgotten memories for {username}. {str(e)}")
+
+
+# ---------------------------------------------------------------------------------------------
+# Model request
+# ---------------------------------------------------------------------------------------------
+def _format_message(message):
+    """Compact ONE stored message. Returns None when it has to be skipped (malformed or a proactive turn without user input)."""
+    formatted = None
 
     try:
-        archive = load_json(filename, {})
-        archive.setdefault(username, []).extend({**entry, "archived_on": today} for entry in removed)
-        save_json(filename, archive)
-    except Exception as e:  # The archive must never break the summary update
-        logger.warning(f"Could not archive {len(removed)} forgotten memories for {username}. {str(e)}")
+        data = json.loads(message["content"])
+        malformed = False
+    except (json.JSONDecodeError, TypeError):
+        malformed = True  # Skip malformed messages
+
+    if not malformed:
+        if message["role"] == "user":
+            if data.get("user_input"):  # Skip empty inputs (proactive question triggers)
+                formatted = {"date": data.get("timestamp"), "user": data["user_input"]}
+        else:
+            formatted = {"robot": data.get("response")}
+
+    return formatted
 
 
 def format_messages(messages):
@@ -324,20 +421,36 @@ def format_messages(messages):
       stored: {"role": "user", "content": "{\\"username\\": \\"Laura\\", \\"proactive_question\\": \\"\\", \\"user_input\\": \\"Hola\\", \\"timestamp\\": \\"07-12-2026 10:14\\"}"}
       result: {"date": "07-12-2026 10:14", "user": "Hola"}
     Robot messages keep only their text ({"robot": "..."}) and proactive turns without user input are dropped."""
-    formatted = []
-    for message in messages:
-        try:
-            data = json.loads(message["content"])
-        except (json.JSONDecodeError, TypeError):
-            continue  # Skip malformed messages
+    formatted = (_format_message(message) for message in messages)
+    return [entry for entry in formatted if entry is not None]
 
-        if message["role"] == "user":
-            if data.get("user_input"):  # Skip empty inputs (proactive question triggers)
-                formatted.append({"date": data.get("timestamp"), "user": data["user_input"]})
-        else:
-            formatted.append({"robot": data.get("response")})
 
-    return formatted
+def _request_operations(payload):
+    """Ask the model for the memory operations. Returns (full result, list of operations)."""
+    response = client.chat.completions.create(
+        model="gpt-6-sol", # or gpt-6-luna with high reasoning
+        response_format={"type": "json_object"},
+        reasoning_effort="medium",
+        messages=[
+            {"role": "developer", "content": summary_prompt},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ],
+    )
+
+    result = json.loads(response.choices[0].message.content)
+    operations = result["operations"]
+
+    if not isinstance(operations, list):
+        raise ValueError("Invalid operations structure")
+
+    return result, operations
+
+
+def _log_model_decisions(username, result, operations):
+    """Log what the model decided before applying it (logs/summary_operations.log)"""
+    ops_logger.info(f"[{username}] Extracted facts :: {json.dumps(result.get('extracted_facts'), ensure_ascii=False)}")
+    for operation in operations:
+        ops_logger.info(f"[{username}] Operation :: {json.dumps(operation, ensure_ascii=False)}")
 
 
 def summarize_user_profile(username, previous_summary, current_messages):
@@ -361,26 +474,8 @@ def summarize_user_profile(username, previous_summary, current_messages):
         "conversations": format_messages(current_messages),
     }
 
-    response = client.chat.completions.create(
-        model="gpt-6-sol", # or gpt-6-luna with high reasoning
-        response_format={"type": "json_object"},
-        reasoning_effort="medium",
-        messages=[
-            {"role": "developer", "content": summary_prompt},
-            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-        ],
-    )
-
-    result = json.loads(response.choices[0].message.content)
-    operations = result["operations"]
-
-    if not isinstance(operations, list):
-        raise ValueError("Invalid operations structure")
-
-    # Log what the model decided before applying it (logs/summary_operations.log)
-    ops_logger.info(f"[{username}] Extracted facts :: {json.dumps(result.get('extracted_facts'), ensure_ascii=False)}")
-    for operation in operations:
-        ops_logger.info(f"[{username}] Operation :: {json.dumps(operation, ensure_ascii=False)}")
+    result, operations = _request_operations(payload)
+    _log_model_decisions(username, result, operations)
 
     apply_operations(summary, [op for op in operations if isinstance(op, dict)], today, username)
     removed = prune_summary(summary, now, username)  # forget by time AFTER the model operations, so a re-mentioned item survives

@@ -1,6 +1,7 @@
 import logging
 import time
 from dataclasses import dataclass
+from typing import Optional
 
 from .google_api import speech_to_text, text_to_speech, compose_streaming_fallback_speech_to_text
 from .conversation_manager_openai_api import generate_response, load_conversation_history, save_conversation_history, clear_conversation_history
@@ -11,20 +12,20 @@ logger.setLevel(logging.DEBUG)
 
 @dataclass
 class Request:
-    audio: str = b''
-    text: str = None
-    username: str = None
+    audio: bytes = b''
+    text: Optional[str] = None
+    username: Optional[str] = None
     proactive_question: str = ''
 
 @dataclass
 class Response:
     request: Request
-    audio: str
-    action: str
-    username: str
+    audio: bytes
+    action: Optional[str]
+    username: Optional[str]
     continue_conversation: bool
     robot_mood: str = 'neutral'
-    text: str = None
+    text: Optional[str] = None
 
 
 def _build_context_variables(request: Request):
@@ -63,10 +64,30 @@ def _build_tts_response(request: Request, text_response: str, robot_context: dic
     )
 
 
+def _respond_to_text(request: Request):
+    ''' LLM + TTS for a request whose text is already known. Returns None when the LLM has nothing to say. '''
+    # Set context variables
+    context_variables = _build_context_variables(request)
+    logger.info(f'Query context :: {context_variables}')
+
+    # Generate the response
+    text_response, robot_context = _generate_llm_response(request.text, context_variables)
+
+    response = None
+    # Check if LLM response text robot is empty
+    if text_response:
+        # TTS + response object
+        response = _build_tts_response(request, text_response, robot_context)
+    else:
+        logger.warning('LLM returned an empty text response, nothing to say')
+
+    return response
+
+
 def query(request: Request):
     """
     Perform query STT + LLM + TTS
-    
+
     Args:
         request (Request): The user request containing audio and context information.
 
@@ -77,68 +98,47 @@ def query(request: Request):
     start_time = time.time()
     request.text = speech_to_text(request.audio)
     logger.info(f"STT result ({time.time() - start_time:.2f} seconds) :: '{request.text}'")
-    
-    if not request.text:
+
+    response = None
+    if request.text:
+        response = _respond_to_text(request)
+    else:
         logger.warning('STT returned an empty transcript, query discarded')
-        return None
 
-    # Set context variables
-    context_variables = _build_context_variables(request)
-    logger.info(f'Query context :: {context_variables}')
+    return response
 
-    # Generate the response
-    text_response, robot_context = _generate_llm_response(request.text, context_variables)
-
-    # Check if LLM response text robot is empty
-    if not text_response:
-        logger.warning('LLM returned an empty text response, nothing to say')
-        return None
-
-    # TTS + response object
-    return _build_tts_response(request, text_response, robot_context)
 
 def query_with_text(request: Request):
     """Process query with text already transcribed LLM + TTS"""
-    if not request.text:
+    response = None
+
+    if request.text:
+        logger.info(f"Processing query with streaming STT text: '{request.text}'")
+        response = _respond_to_text(request)
+    else:
         logger.warning('Empty text in query_with_text, query discarded')
-        return None
 
-    logger.info(f"Processing query with streaming STT text: '{request.text}'")
-
-    # Set context variables
-    context_variables = _build_context_variables(request)
-    logger.info(f'Query context :: {context_variables}')
-
-    # Generate the response
-    text_response, robot_context = _generate_llm_response(request.text, context_variables)
-
-    # Check if LLM response text robot is empty
-    if not text_response:
-        logger.warning('LLM returned an empty text response, nothing to say')
-        return None
-
-    # TTS + response object
-    return _build_tts_response(request, text_response, robot_context)
+    return response
 
 
 def streaming_stt(audio_generator):
     """
     Perform only streaming STT
     This is used to get the transcript quickly while maintaining proper state synchronization
-    
+
     Args:
         audio_generator: Generator that yields audio chunks from the microphone
-        
+
     Returns:
         str: Transcript from streaming STT, or empty string if no speech detected
     """
     transcript, silence_detection_time = compose_streaming_fallback_speech_to_text(audio_generator)
-    
+
     if silence_detection_time is not None:
         logger.info(f"Streaming STT result (silence detection: {silence_detection_time:.3f} seconds) :: '{transcript}'")
     else:
         logger.info(f"Streaming STT result (no final result) :: '{transcript}'")
-    
+
     return transcript
 
 
@@ -156,6 +156,7 @@ def proactive_query(request: Request):
 
     # TTS + response object
     return _build_tts_response(request, text_response, robot_context)
+
 
 def load_conversation_db(username):
     # Load conversation history for the user
